@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>业务仪表盘</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <h1>业务仪表盘</h1>
+
+    <div id="auth">
+      <form id="login-form">
+        <label for="username">用户名</label>
+        <input type="text" id="username" placeholder="用户名" required />
+        <label for="password">密码</label>
+        <input type="password" id="password" placeholder="密码" required />
+        <button type="submit">登录</button>
+      </form>
+      <div id="user-info" style="display:none"></div>
+    </div>
+
+    <div id="dataset-tabs" class="tabs">
+      <button data-dataset="clients" class="tab active">客户</button>
+      <button data-dataset="orders" class="tab">生产订单</button>
+      <button data-dataset="cpr" class="tab">组件零件关联</button>
+      <button data-dataset="err" class="tab">员工角色关联</button>
+      <button data-dataset="psr" class="tab">零件供应商关联</button>
+    </div>
+
+    <div class="toolbar">
+      <label for="search" class="sr-only">搜索</label>
+      <input id="search" type="text" placeholder="搜索...（按当前表字段包含匹配）" />
+      <div class="pager">
+        <button id="prev-page">上一页</button>
+        <span id="page-info">第 1 页</span>
+        <button id="next-page">下一页</button>
+      </div>
+    </div>
+
+    <div id="error" class="error" style="display:none"></div>
+    <div id="loading" class="loading" style="display:none">加载中...</div>
+
+    <div id="admin-panel" style="display:none">
+      <h2 id="form-title">创建</h2>
+      <form id="create-form"></form>
+    </div>
+
+    <div class="table-wrap">
+      <table id="data-table">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="empty" class="empty" style="display:none">暂无数据</div>
+  </div>
+
+  <script>
+    let token = null;
+    let role = 'guest';
+    let current = 'clients';
+    let allRows = [];
+    let page = 1;
+    const pageSize = 10;
+
+    const endpoints = {
+      clients: { list: '/clients', create: '/clients', del: (id) => `/clients/${id}` },
+      orders: { list: '/orders', create: '/orders', del: (id) => `/orders/${id}` },
+      cpr: { list: '/component-part-relations', create: '/component-part-relations', del: (id) => `/component-part-relations/${id}` },
+      err: { list: '/employee-role-relations', create: '/employee-role-relations', del: (id) => `/employee-role-relations/${id}` },
+      psr: { list: '/part-supplier-relations', create: '/part-supplier-relations', del: (id) => `/part-supplier-relations/${id}` },
+    };
+
+    const tableSchemas = {
+      clients: {
+        headers: ['ClientID','ClientName','ClientType','ContactPerson','ContactPhone','Email','CooperationStartDate','QualificationLevel','CreateTime','Actions'],
+        row: (r) => [r.ClientID, r.ClientName, r.ClientType, r.ContactPerson, r.ContactPhone, r.Email, new Date(r.CooperationStartDate).toLocaleDateString(), r.QualificationLevel, new Date(r.CreateTime).toLocaleString(), actionButtons(r.ClientID)],
+        idField: 'ClientID',
+      },
+      orders: {
+        headers: ['OrderID','ClientID','OrderType','OrderStatus','OrderTime','RequiredFinishTime','ActualFinishTime','OrderAmount','DeliveryAddress','PaymentStatus','Priority','Actions'],
+        row: (o) => [o.OrderID, o.ClientID, o.OrderType, o.OrderStatus, new Date(o.OrderTime).toLocaleString(), new Date(o.RequiredFinishTime).toLocaleString(), o.ActualFinishTime ? new Date(o.ActualFinishTime).toLocaleString() : '', o.OrderAmount, o.DeliveryAddress, o.PaymentStatus, o.Priority, actionButtons(o.OrderID)],
+        idField: 'OrderID',
+      },
+      cpr: {
+        headers: ['RelationID','ComponentID','PartID','RequiredQty','AssemblyPosition','AssemblyProcessRequirement','QualityStandard','Remark','Actions'],
+        row: (r) => [r.RelationID, r.ComponentID, r.PartID, r.RequiredQty, r.AssemblyPosition || '', r.AssemblyProcessRequirement || '', r.QualityStandard || '', r.Remark || '', actionButtons(r.RelationID)],
+        idField: 'RelationID',
+      },
+      err: {
+        headers: ['RelationID','EmployeeID','RoleID','EffectiveTime','ExpireTime','Actions'],
+        row: (r) => [r.RelationID, r.EmployeeID, r.RoleID, r.EffectiveTime ? new Date(r.EffectiveTime).toLocaleString() : '', r.ExpireTime ? new Date(r.ExpireTime).toLocaleString() : '', actionButtons(r.RelationID)],
+        idField: 'RelationID',
+      },
+      psr: {
+        headers: ['RelationID','PartID','SupplierID','SupplyType','SupplyPrice','SupplyCycle','CooperationStatus','Actions'],
+        row: (r) => [r.RelationID, r.PartID, r.SupplierID, r.SupplyType, r.SupplyPrice ?? '', r.SupplyCycle || '', r.CooperationStatus || '', actionButtons(r.RelationID)],
+        idField: 'RelationID',
+      },
+    };
+
+    function setLoading(on) {
+      document.getElementById('loading').style.display = on ? 'block' : 'none';
+    }
+    function showError(msg) {
+      const el = document.getElementById('error');
+      el.textContent = msg || '';
+      el.style.display = msg ? 'block' : 'none';
+    }
+    function toggleEmpty(show) {
+      document.getElementById('empty').style.display = show ? 'block' : 'none';
+    }
+
+    function actionButtons(id) {
+      return role === 'admin' ? `<button class="delete-btn" data-id="${id}">删除</button>` : '';
+    }
+
+    function renderTableHeader(headers) {
+      const thead = document.querySelector('#data-table thead');
+      thead.innerHTML = `<tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>`;
+    }
+
+    function renderPage() {
+      const tbody = document.querySelector('#data-table tbody');
+      const search = document.getElementById('search').value.trim().toLowerCase();
+      const filtered = !search ? allRows : allRows.filter(r => JSON.stringify(r).toLowerCase().includes(search));
+      const total = filtered.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(page, maxPage);
+      document.getElementById('page-info').textContent = `第 ${page} 页 / 共 ${maxPage} 页（${total} 条）`;
+      tbody.innerHTML = '';
+      toggleEmpty(total === 0);
+      const start = (page - 1) * pageSize;
+      const slice = filtered.slice(start, start + pageSize);
+      for (const row of slice) {
+        const tr = document.createElement('tr');
+        const cells = tableSchemas[current].row(row);
+        tr.innerHTML = cells.map(c => `<td title="${String(c).replace(/"/g,'&quot;')}">${c}</td>`).join('');
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function fetchList() {
+      setLoading(true);
+      showError('');
+      toggleEmpty(false);
+      try {
+        const res = await fetch(endpoints[current].list);
+        if (!res.ok) {
+          showError(`加载失败: ${res.status}`);
+          allRows = [];
+          renderPage();
+          return;
+        }
+        allRows = await res.json();
+        page = 1;
+        renderPage();
+      } catch (e) {
+        showError(e.message || '加载失败');
+        allRows = [];
+        renderPage();
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    function renderForm() {
+      const panel = document.getElementById('admin-panel');
+      panel.style.display = role === 'admin' ? 'block' : 'none';
+      const form = document.getElementById('create-form');
+      if (current === 'clients') {
+        form.innerHTML = `
+          <input name="ClientID" placeholder="ClientID" required />
+          <input name="ClientName" placeholder="ClientName" required />
+          <select name="ClientType">
+            <option>整机厂</option>
+            <option>维修厂</option>
+            <option>运营商</option>
+          </select>
+          <input name="ContactPerson" placeholder="ContactPerson" required />
+          <input name="ContactPhone" placeholder="ContactPhone" required />
+          <input name="Email" type="email" placeholder="Email" required />
+          <input name="CooperationStartDate" type="datetime-local" placeholder="CooperationStartDate" />
+          <select name="QualificationLevel">
+            <option>S</option>
+            <option>A</option>
+            <option>B</option>
+            <option>C</option>
+          </select>
+          <button type="submit">创建</button>`;
+      } else if (current === 'orders') {
+        form.innerHTML = `
+          <input name="OrderID" placeholder="OrderID" required />
+          <input name="ClientID" placeholder="ClientID" required />
+          <select name="OrderType">
+            <option>机身组件</option>
+            <option>机翼组件</option>
+            <option>定制组件</option>
+          </select>
+          <select name="OrderStatus">
+            <option>设计中</option>
+            <option>生产中</option>
+            <option>检测中</option>
+            <option>已交付</option>
+            <option>已取消</option>
+          </select>
+          <input name="OrderTime" type="datetime-local" placeholder="OrderTime" />
+          <input name="RequiredFinishTime" type="datetime-local" placeholder="RequiredFinishTime" required />
+          <input name="ActualFinishTime" type="datetime-local" placeholder="ActualFinishTime" />
+          <input name="OrderAmount" type="number" step="0.01" placeholder="OrderAmount" required />
+          <input name="DeliveryAddress" placeholder="DeliveryAddress" required />
+          <select name="PaymentStatus">
+            <option>未付款</option>
+            <option>部分付款</option>
+            <option>已付款</option>
+            <option>逾期未付</option>
+          </select>
+          <input name="Priority" type="number" min="1" max="5" value="3" required />
+          <button type="submit">创建</button>`;
+      } else if (current === 'cpr') {
+        form.innerHTML = `
+          <input name="RelationID" placeholder="RelationID" required />
+          <input name="ComponentID" placeholder="ComponentID" required />
+          <input name="PartID" placeholder="PartID" required />
+          <input name="RequiredQty" type="number" min="1" placeholder="RequiredQty" required />
+          <input name="AssemblyPosition" placeholder="AssemblyPosition" />
+          <textarea name="AssemblyProcessRequirement" placeholder="AssemblyProcessRequirement"></textarea>
+          <input name="QualityStandard" placeholder="QualityStandard" />
+          <textarea name="Remark" placeholder="Remark"></textarea>
+          <button type="submit">创建</button>`;
+      } else if (current === 'err') {
+        form.innerHTML = `
+          <input name="RelationID" placeholder="RelationID" required />
+          <input name="EmployeeID" placeholder="EmployeeID" required />
+          <input name="RoleID" placeholder="RoleID" required />
+          <input name="EffectiveTime" type="datetime-local" placeholder="EffectiveTime" />
+          <input name="ExpireTime" type="datetime-local" placeholder="ExpireTime" />
+          <button type="submit">创建</button>`;
+      } else if (current === 'psr') {
+        form.innerHTML = `
+          <input name="RelationID" placeholder="RelationID" required />
+          <input name="PartID" placeholder="PartID" required />
+          <input name="SupplierID" placeholder="SupplierID" required />
+          <select name="SupplyType">
+            <option>核心</option>
+            <option>备用</option>
+          </select>
+          <input name="SupplyPrice" type="number" step="0.01" placeholder="SupplyPrice" />
+          <input name="SupplyCycle" placeholder="SupplyCycle" />
+          <input name="CooperationStatus" placeholder="CooperationStatus" />
+          <button type="submit">创建</button>`;
+      }
+    }
+
+    async function switchDataset(ds) {
+      current = ds;
+      document.querySelectorAll('#dataset-tabs .tab').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-dataset') === ds));
+      renderTableHeader(tableSchemas[current].headers);
+      renderForm();
+      await fetchList();
+    }
+
+    document.getElementById('dataset-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab');
+      if (!btn) return;
+      const ds = btn.getAttribute('data-dataset');
+      switchDataset(ds);
+    });
+
+    document.getElementById('search').addEventListener('input', () => {
+      page = 1;
+      renderPage();
+    });
+    document.getElementById('prev-page').addEventListener('click', () => {
+      page = Math.max(1, page - 1);
+      renderPage();
+    });
+    document.getElementById('next-page').addEventListener('click', () => {
+      const total = allRows.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(maxPage, page + 1);
+      renderPage();
+    });
+
+    document.getElementById('create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const fd = new FormData(e.target);
+      let body;
+      if (current === 'clients') {
+        body = {
+          ClientID: fd.get('ClientID').trim(),
+          ClientName: fd.get('ClientName').trim(),
+          ClientType: fd.get('ClientType'),
+          ContactPerson: fd.get('ContactPerson').trim(),
+          ContactPhone: fd.get('ContactPhone').trim(),
+          Email: fd.get('Email').trim(),
+          CooperationStartDate: (fd.get('CooperationStartDate')||'').trim() ? new Date(fd.get('CooperationStartDate')).toISOString() : null,
+          QualificationLevel: fd.get('QualificationLevel')
+        };
+      } else if (current === 'orders') {
+        body = {
+          OrderID: fd.get('OrderID').trim(),
+          ClientID: fd.get('ClientID').trim(),
+          OrderType: fd.get('OrderType'),
+          OrderStatus: fd.get('OrderStatus'),
+          OrderTime: (fd.get('OrderTime')||'').trim() ? new Date(fd.get('OrderTime')).toISOString() : null,
+          RequiredFinishTime: new Date(fd.get('RequiredFinishTime')).toISOString(),
+          ActualFinishTime: (fd.get('ActualFinishTime')||'').trim() ? new Date(fd.get('ActualFinishTime')).toISOString() : null,
+          OrderAmount: parseFloat(fd.get('OrderAmount')),
+          DeliveryAddress: fd.get('DeliveryAddress').trim(),
+          PaymentStatus: fd.get('PaymentStatus'),
+          Priority: parseInt(fd.get('Priority'), 10)
+        };
+      } else if (current === 'cpr') {
+        body = {
+          RelationID: fd.get('RelationID').trim(),
+          ComponentID: fd.get('ComponentID').trim(),
+          PartID: fd.get('PartID').trim(),
+          RequiredQty: parseInt(fd.get('RequiredQty'), 10),
+          AssemblyPosition: (fd.get('AssemblyPosition')||'').trim() || null,
+          AssemblyProcessRequirement: (fd.get('AssemblyProcessRequirement')||'').trim() || null,
+          QualityStandard: (fd.get('QualityStandard')||'').trim() || null,
+          Remark: (fd.get('Remark')||'').trim() || null,
+        };
+      } else if (current === 'err') {
+        body = {
+          RelationID: fd.get('RelationID').trim(),
+          EmployeeID: fd.get('EmployeeID').trim(),
+          RoleID: fd.get('RoleID').trim(),
+          EffectiveTime: (fd.get('EffectiveTime')||'').trim() ? new Date(fd.get('EffectiveTime')).toISOString() : null,
+          ExpireTime: (fd.get('ExpireTime')||'').trim() ? new Date(fd.get('ExpireTime')).toISOString() : null,
+        };
+      } else if (current === 'psr') {
+        body = {
+          RelationID: fd.get('RelationID').trim(),
+          PartID: fd.get('PartID').trim(),
+          SupplierID: fd.get('SupplierID').trim(),
+          SupplyType: fd.get('SupplyType'),
+          SupplyPrice: (fd.get('SupplyPrice')||'').trim() ? parseFloat(fd.get('SupplyPrice')) : null,
+          SupplyCycle: (fd.get('SupplyCycle')||'').trim() || null,
+          CooperationStatus: (fd.get('CooperationStatus')||'').trim() || null,
+        };
+      }
+      const res = await fetch(endpoints[current].create, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '操作失败');
+        } catch { alert('操作失败'); }
+      }
+      e.target.reset();
+      await fetchList();
+    });
+
+    document.querySelector('#data-table').addEventListener('click', async (e) => {
+      const btn = e.target.closest('.delete-btn');
+      if (!btn) return;
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const id = btn.getAttribute('data-id');
+      const res = await fetch(endpoints[current].del(id), { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok && res.status !== 204) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '删除失败');
+        } catch { alert('删除失败'); }
+      }
+      await fetchList();
+    });
+
+    async function refreshUser() {
+      if (!token) {
+        role = 'guest';
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const res = await fetch('/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) {
+        role = 'guest';
+        token = null;
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const me = await res.json();
+      role = me.role;
+      const info = document.getElementById('user-info');
+      info.textContent = `已登录: ${me.username} (${me.role})`;
+      info.style.display = 'block';
+      document.getElementById('admin-panel').style.display = role === 'admin' ? 'block' : 'none';
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const body = new URLSearchParams();
+      body.append('username', username);
+      body.append('password', password);
+      body.append('grant_type', 'password');
+      const res = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      if (!res.ok) {
+        const data = await res.json();
+        alert(data.detail || '登录失败');
+        return;
+      }
+      const data = await res.json();
+      token = data.access_token;
+      await refreshUser();
+      await switchDataset(current);
+    });
+
+    // Initial render
+    refreshUser();
+    switchDataset('clients');
+  </script>
+</body>
+</html>
